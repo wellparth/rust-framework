@@ -48,7 +48,7 @@
 //! [`RequireVerifiedEmail`] keeps users who haven't verified their email out of routes.
 //!
 //! To authenticate requests by something other than the session, such as an API key, implement
-//! [`RequestGuard`] and protect routes with [`Authenticate::via`].
+//! [`RequestGuard`] and attach [`Authenticate::via`] or [`Authenticate::try_via`] to routes.
 
 mod passwords;
 pub mod social;

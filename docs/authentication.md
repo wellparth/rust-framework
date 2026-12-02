@@ -526,6 +526,43 @@ pub async fn me(Authenticated(user): Authenticated<User>) -> Json<User> {
 
 A request guard needs no session, so it works on routes in the `api` group. Because there's no session there, `login`, `attempt`, `logout`, and `update_password` return a server error on those routes.
 
+<a name="optional-and-fallback-request-guards"></a>
+### Optional and fallback request guards
+
+When authentication should be optional—or when a route should accept either a token or the browser session—use `Authenticate::try_via`. Unlike `via`, `try_via` lets requests continue when the guard returns `None` instead of immediately failing with `401`.
+
+On public routes in the `api` group, `try_via` lets `Auth<User>` and `request.user()` return `None` for guests, while `Authenticated<User>` still rejects unauthenticated requests:
+
+```rust
+use laravel::auth::{Auth, Authenticate};
+use laravel::prelude::*;
+
+route.get("/feed", feed).middleware(Authenticate::try_via::<ApiTokens>());
+
+pub async fn feed(auth: Auth<User>) -> laravel::Result<String> {
+    Ok(match auth.user().await? {
+        Some(user) => format!("Personalized feed for {}", user.name),
+        None => "Public feed".to_owned(),
+    })
+}
+```
+
+You can also compose `try_via` ahead of `Authenticate` on `web` routes to accept either a bearer token or the session cookie, or chain `try_via` ahead of `Authenticate::via` to try multiple request guards in order:
+
+```rust
+// Accept a bearer token first, falling back to the session guard:
+route
+    .get("/orders", orders::index)
+    .middleware(Authenticate::try_via::<ApiTokens>())
+    .middleware(Authenticate);
+
+// Try multiple request guards in order, rejecting with 401 if none matches:
+route
+    .get("/webhooks", webhooks::index)
+    .middleware(Authenticate::try_via::<JwtTokens>())
+    .middleware(Authenticate::via::<ApiTokens>());
+```
+
 <a name="testing"></a>
 ## Testing
 

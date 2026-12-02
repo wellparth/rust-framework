@@ -1173,6 +1173,319 @@ async fn validation_checks_the_password_of_a_user_from_a_request_guard() {
         .assert_invalid_messages(&[("current_password", "The password is incorrect.")]);
 }
 
+/// Authenticates a request whose `x-api-key` header holds a user's email address, or fails when
+/// `x-fail-guard` is sent, while counting guard invocations.
+struct HeaderTokens {
+    users: Arc<Users>,
+    calls: AtomicUsize,
+}
+
+impl RequestGuard for HeaderTokens {
+    type User = User;
+
+    async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+
+        if request.header("x-fail-guard").is_some() {
+            return Err(laravel::abort_with(503, "Token backend unavailable."));
+        }
+
+        let Some(token) = request.header("x-api-key") else {
+            return Ok(None);
+        };
+
+        self.users.find_for_login(token).await
+    }
+}
+
+#[derive(Deserialize, Validate)]
+#[validate(authenticated)]
+struct AuthenticatedInput {
+    #[validate(required)]
+    title: String,
+}
+
+#[tokio::test]
+async fn optional_request_guards_allow_guests_on_stateless_routes() {
+    async fn feed(auth: Auth<User>, request: Request) -> laravel::Result<String> {
+        let from_auth = auth.user().await?.map(|user| user.email);
+        let from_request = request.user::<User>().await?.map(|user| user.email);
+        let logged_in = request.authenticated().await?;
+        assert_eq!(from_auth, from_request);
+
+        Ok(match from_auth {
+            Some(email) => format!("user:{email}:{logged_in}"),
+            None => format!("guest:{logged_in}"),
+        })
+    }
+
+    async fn guarded_input(Valid(input): Valid<AuthenticatedInput>) -> String {
+        input.title
+    }
+
+    async fn guarded_password(Valid(_): Valid<UpdatePassword>) -> NoContent {
+        NoContent
+    }
+
+    let (_, users) = with_taylor().await;
+    let tokens = Arc::new(HeaderTokens {
+        users: Arc::clone(&users),
+        calls: AtomicUsize::new(0),
+    });
+    let shared_tokens = Arc::clone(&tokens);
+
+    let build = |with_session_guard: bool| {
+        let users = Arc::clone(&users);
+        let tokens = Arc::clone(&shared_tokens);
+        let builder = if with_session_guard {
+            configure(&users)
+        } else {
+            Application::configure()
+                .for_testing(env!("CARGO_MANIFEST_DIR"))
+                .with_services(move |app| {
+                    app.instance_as(users);
+                })
+        };
+
+        builder
+            .with_services(move |app| {
+                app.instance_as(tokens);
+            })
+            .with_routing(|routing, _| {
+                routing.api(|route| {
+                    route
+                        .middleware(Authenticate::try_via::<HeaderTokens>())
+                        .group(|route| {
+                            route.get("/feed", feed);
+                            route.get("/required", me);
+                            route.post("/posts", guarded_input);
+                            route.post("/password", guarded_password);
+                        });
+                });
+            })
+            .create()
+    };
+
+    for pure_api in [false, true] {
+        let app = build(!pure_api);
+        tokens.calls.store(0, Ordering::SeqCst);
+
+        app.get("/api/feed")
+            .header("x-api-key", "taylor@example.com")
+            .await
+            .assert_ok()
+            .assert_see("user:taylor@example.com:true");
+        app.get("/api/feed").await.assert_ok().assert_see("guest:false");
+        app.get("/api/feed")
+            .header("x-api-key", "nobody@example.com")
+            .await
+            .assert_ok()
+            .assert_see("guest:false");
+        assert_eq!(tokens.calls.load(Ordering::SeqCst), 3);
+
+        app.get("/api/feed")
+            .acting_as(&users.get("taylor@example.com"))
+            .await
+            .assert_ok()
+            .assert_see("user:taylor@example.com:true");
+        assert_eq!(
+            tokens.calls.load(Ordering::SeqCst),
+            3,
+            "acting_as skips running the optional request guard"
+        );
+
+        app.get("/api/required")
+            .header("accept", "application/json")
+            .await
+            .assert_unauthorized();
+        app.get("/api/required")
+            .header("x-api-key", "taylor@example.com")
+            .await
+            .assert_ok()
+            .assert_see("Hello, taylor@example.com");
+
+        app.post("/api/posts")
+            .json(json!({ "title": "hello" }))
+            .await
+            .assert_unauthorized();
+        app.post("/api/posts")
+            .header("x-api-key", "taylor@example.com")
+            .json(json!({ "title": "hello" }))
+            .await
+            .assert_ok()
+            .assert_see("hello");
+
+        app.post("/api/password")
+            .header("accept", "application/json")
+            .json(json!({ "current_password": "secret-password", "password": "new-password" }))
+            .await
+            .assert_invalid_messages(&[("current_password", "The password is incorrect.")]);
+
+        app.get("/api/feed")
+            .header("x-fail-guard", "1")
+            .await
+            .assert_status(503);
+    }
+}
+
+#[tokio::test]
+async fn try_via_composes_with_session_and_fallback_request_guards() {
+    async fn optional_user(auth: Auth<User>) -> laravel::Result<String> {
+        Ok(match auth.user().await? {
+            Some(user) => user.email,
+            None => "guest".to_owned(),
+        })
+    }
+
+    let users = Arc::new(Users::default());
+    let header_tokens = Arc::new(HeaderTokens {
+        users: Arc::clone(&users),
+        calls: AtomicUsize::new(0),
+    });
+    let email_calls = Arc::new(AtomicUsize::new(0));
+    let counted_email_calls = Arc::clone(&email_calls);
+    let shared_users = Arc::clone(&users);
+    let shared_headers = Arc::clone(&header_tokens);
+
+    struct CountedEmailTokens {
+        users: Arc<Users>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl RequestGuard for CountedEmailTokens {
+        type User = User;
+
+        async fn user(&self, request: &Request) -> laravel::Result<Option<User>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let Some(token) = request.bearer_token() else {
+                return Ok(None);
+            };
+
+            self.users.find_for_login(token).await
+        }
+    }
+
+    let app = configure(&users)
+        .with_services(move |app| {
+            app.instance_as(shared_headers);
+            app.instance(CountedEmailTokens {
+                users: shared_users,
+                calls: counted_email_calls,
+            });
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route
+                    .get("/hybrid", me)
+                    .middleware(Authenticate::try_via::<CountedEmailTokens>())
+                    .middleware(Authenticate);
+                route
+                    .get("/hybrid-optional", optional_user)
+                    .middleware(Authenticate::try_via::<CountedEmailTokens>());
+                route
+                    .get("/hybrid-keyed", optional_user)
+                    .middleware(AskForTheUser)
+                    .middleware(Authenticate::try_via::<CountedEmailTokens>());
+            });
+            routing.api(|route| {
+                route
+                    .get("/multi", me)
+                    .middleware(Authenticate::try_via::<HeaderTokens>())
+                    .middleware(Authenticate::via::<CountedEmailTokens>());
+                route
+                    .get("/stateless-auth", me)
+                    .middleware(Authenticate::try_via::<HeaderTokens>())
+                    .middleware(Authenticate);
+            });
+        })
+        .create();
+    let password = app.scope(async || hash::make("secret-password").await).await.unwrap();
+    users.add("taylor@example.com", Some(password));
+    users.add("abigail@example.com", None);
+
+    let session = log_in(&app, "secret-password", false).await;
+
+    // Hybrid protected route: bearer token, session fallback, token precedence, and guest rejection...
+    app.get("/hybrid")
+        .header("authorization", "Bearer abigail@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, abigail@example.com");
+    app.get("/hybrid")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    app.get("/hybrid")
+        .with_cookies_from(&session)
+        .header("authorization", "Bearer abigail@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, abigail@example.com");
+    app.get("/hybrid")
+        .header("accept", "application/json")
+        .await
+        .assert_unauthorized();
+    let guest = app.get("/hybrid").await;
+    guest.assert_redirect_to("http://localhost/login");
+    app.post("/login")
+        .with_cookies_from(&guest)
+        .form(json!({ "email": "taylor@example.com", "password": "secret-password" }))
+        .await
+        .assert_redirect_to("http://localhost/hybrid");
+
+    // Hybrid optional route: token, session fallback, or guest; and cache cleared after guest check...
+    app.get("/hybrid-optional")
+        .header("authorization", "Bearer abigail@example.com")
+        .await
+        .assert_ok()
+        .assert_see("abigail@example.com");
+    app.get("/hybrid-optional")
+        .with_cookies_from(&session)
+        .await
+        .assert_ok()
+        .assert_see("taylor@example.com");
+    app.get("/hybrid-optional").await.assert_ok().assert_see("guest");
+    app.get("/hybrid-keyed")
+        .header("authorization", "Bearer abigail@example.com")
+        .await
+        .assert_ok()
+        .assert_see("abigail@example.com");
+    app.get("/hybrid-keyed").await.assert_ok().assert_see("guest");
+
+    // Multi-guard fallback: primary short-circuits secondary, otherwise falls back to secondary...
+    header_tokens.calls.store(0, Ordering::SeqCst);
+    email_calls.store(0, Ordering::SeqCst);
+    app.get("/api/multi")
+        .header("x-api-key", "abigail@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, abigail@example.com");
+    assert_eq!(header_tokens.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(email_calls.load(Ordering::SeqCst), 0);
+
+    app.get("/api/multi")
+        .header("authorization", "Bearer taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    assert_eq!(header_tokens.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(email_calls.load(Ordering::SeqCst), 1);
+
+    app.get("/api/multi").await.assert_unauthorized();
+
+    // Authenticate after try_via on a stateless route returns 401 when unauthenticated, not 500...
+    app.get("/api/stateless-auth")
+        .header("x-api-key", "taylor@example.com")
+        .await
+        .assert_ok()
+        .assert_see("Hello, taylor@example.com");
+    app.get("/api/stateless-auth")
+        .header("accept", "application/json")
+        .await
+        .assert_unauthorized();
+}
+
 /// Ask for a reset link for `email`, open it, and return the token and the email its page shows.
 /// `None` when no link was sent.
 async fn reset_link(app: &Application, email: &str) -> Option<(String, String)> {

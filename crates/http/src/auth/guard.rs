@@ -1,5 +1,6 @@
 use crate::session::SessionInternals as _;
 use std::fmt;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -88,7 +89,8 @@ impl<U: Authenticatable> ErasedGuard for Definition<U> {
 
 /// A user that a source other than the session authenticated for this request. The source is
 /// either a [`RequestGuard`](super::RequestGuard) that [`Authenticate::via`](super::Authenticate::via)
-/// ran, or [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as).
+/// or [`Authenticate::try_via`](super::Authenticate::try_via) ran, or
+/// [`TestRequest::acting_as`](crate::testing::TestRequest::acting_as).
 #[derive(Clone)]
 pub struct RequestUser<U>(pub(crate) U);
 
@@ -117,6 +119,31 @@ impl<U: Authenticatable> RequestUser<U> {
             });
         }
         extensions.insert(Self(user));
+    }
+}
+
+/// Marks that an optional [`RequestGuard`](super::RequestGuard) ran for user type `U` on this
+/// request and left it unauthenticated, so [`Auth`] treats stateless routes as guests instead of
+/// failing with a missing-guard error.
+pub(super) struct AttemptedRequestGuard<U>(PhantomData<fn() -> U>);
+
+impl<U> Clone for AttemptedRequestGuard<U> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<U> Copy for AttemptedRequestGuard<U> {}
+
+impl<U> fmt::Debug for AttemptedRequestGuard<U> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("AttemptedRequestGuard").finish_non_exhaustive()
+    }
+}
+
+impl<U: 'static> AttemptedRequestGuard<U> {
+    pub(super) fn mark(extensions: &mut http::Extensions) {
+        extensions.insert(Self(PhantomData));
     }
 }
 
@@ -171,10 +198,11 @@ impl AuthCache {
 /// cookie. A session or remember cookie created before the user's password changed doesn't log
 /// them in, so changing a password logs the user out on every other device.
 ///
-/// On a route that [`Authenticate::via`](super::Authenticate::via) protects, the user is the one
-/// that the route's [`RequestGuard`](super::RequestGuard) authenticated. On such a route, when `U`
-/// isn't the session guard's user type, the methods that use the session, such as `login` and
-/// `logout`, fail.
+/// On a route that [`Authenticate::via`](super::Authenticate::via) protects—or where
+/// [`Authenticate::try_via`](super::Authenticate::try_via) authenticates a user—the user is the
+/// one that the route's [`RequestGuard`](super::RequestGuard) authenticated. On such a route, when
+/// `U` isn't the session guard's user type, or when the route has no session, the methods that
+/// use the session, such as `login` and `logout`, fail.
 pub struct Auth<U: Authenticatable>(Arc<State<U>>);
 
 struct State<U: Authenticatable> {
@@ -334,8 +362,10 @@ impl<U: Authenticatable> Auth<U> {
         let services = super::services(extensions)?.clone();
         let registry = services.resolve::<Registry>().await?;
         let preset = extensions.get::<RequestUser<U>>().map(|user| user.0.clone());
+        let attempted = extensions.get::<AttemptedRequestGuard<U>>().is_some();
 
-        // A request guard's user goes without the session guard on routes without both...
+        // A request guard's user (or a guest allowed by an optional request guard) goes without
+        // the session guard on routes without both...
         let session = match (registry.find::<U>(), extensions.get::<Session>()) {
             (Some(definition), Some(session)) => Some(Stateful {
                 encrypter: crate::crypt::of_request(extensions)?.clone(),
@@ -348,12 +378,13 @@ impl<U: Authenticatable> Auth<U> {
                     .and_then(|_| crate::cookie::parse(headers).find(|cookie| cookie.name() == COOKIE))
                     .and_then(|cookie| serde_json::from_str(cookie.value()).ok()),
             }),
-            _ if preset.is_some() => None,
+            _ if preset.is_some() || attempted => None,
             (None, _) => return Err(super::no_session_guard::<U>()),
             (Some(_), None) => {
                 return Err(crate::error::fail(
                     "can't authenticate the user: this route has no request guard and no session; add \
-                     `Authenticate::via::<G>()` to the route, or move it to the `web` group",
+                     `Authenticate::via::<G>()` or `Authenticate::try_via::<G>()` to the route, or \
+                     move it to the `web` group",
                 ));
             }
         };

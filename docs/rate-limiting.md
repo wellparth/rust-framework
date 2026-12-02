@@ -73,7 +73,7 @@ route.get("/status", status::show).without_middleware::<Throttle>();
 
 Throttles track a separate counter for each client. For authenticated users, Laravel keys the counter by user ID so all of their requests share one limit across devices and IP addresses. For guests, Laravel keys the counter by IP address as resolved by your [trusted proxies](middleware.md#trusting-proxies).
 
-Laravel resolves the authenticated user from the session or from a [request guard](authentication.md#request-guards) such as an `ApiTokens` guard. Because request guards authenticate inside `Authenticate::via`, attach `Throttle` after it so the throttle can identify the user rather than falling back to their IP address:
+Laravel resolves the authenticated user from the session or from a [request guard](authentication.md#request-guards) such as an `ApiTokens` guard. Because request guards authenticate inside `Authenticate::via` or `Authenticate::try_via`, attach `Throttle` after them so the throttle can identify the user rather than falling back to their IP address:
 
 ```rust
 use laravel::auth::Authenticate;

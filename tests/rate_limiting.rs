@@ -200,6 +200,10 @@ fn app() -> Application {
                     .get("/sensor", ok)
                     .middleware(Authenticate::via::<DeviceTokens>())
                     .middleware(Throttle::new(Limit::per_minute(1)));
+                route
+                    .get("/feed", ok)
+                    .middleware(Authenticate::try_via::<IdTokens>())
+                    .middleware(Throttle::new(Limit::per_minute(1)));
             });
         })
         .create();
@@ -339,6 +343,22 @@ async fn api_routes_count_the_user_a_request_guard_authenticates() {
         .await
         .assert_status(429);
     app.get("/api/me").token("2").await.assert_ok();
+}
+
+#[tokio::test]
+async fn api_routes_with_optional_request_guard_throttle_users_and_fall_back_to_ip_for_guests() {
+    let app = app();
+
+    app.get("/api/feed").token("1").with_ip([10, 0, 0, 1]).await.assert_ok();
+    app.get("/api/feed")
+        .token("1")
+        .with_ip([10, 0, 0, 2])
+        .await
+        .assert_status(429);
+
+    app.get("/api/feed").with_ip([10, 0, 0, 2]).await.assert_ok();
+    app.get("/api/feed").with_ip([10, 0, 0, 2]).await.assert_status(429);
+    app.get("/api/feed").with_ip([10, 0, 0, 3]).await.assert_ok();
 }
 
 #[tokio::test]

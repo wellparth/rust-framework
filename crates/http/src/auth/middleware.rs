@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use http::{Method, StatusCode};
 
-use super::{AuthCache, INTENDED, Registry, RequestGuard, RequestUser};
+use super::{AttemptedRequestGuard, AuthCache, INTENDED, Registry, RequestGuard, RequestUser};
 use crate::error::{Error, Result};
 use crate::http::{Middleware, Next};
 use crate::http::{Redirect, Request, Response};
@@ -125,17 +125,72 @@ impl Authenticate {
     /// ```
     #[must_use]
     pub fn via<G: RequestGuard>() -> AuthenticateVia<G> {
-        AuthenticateVia(PhantomData)
+        AuthenticateVia {
+            required: true,
+            guard: PhantomData,
+        }
+    }
+
+    /// Authenticates requests with a [`RequestGuard`] when the guard finds a user, and lets guests
+    /// continue otherwise.
+    ///
+    /// Use `try_via` on public routes that behave differently when a request carries a token, or
+    /// before [`Authenticate`] (or [`Authenticate::via`]) to fall back from token authentication
+    /// to the session or another request guard. When `G` returns `None` on a route without a
+    /// session, [`Auth`](super::Auth) and [`Request::user`] return `None`, while
+    /// [`Authenticated`](super::Authenticated) still rejects the guest.
+    ///
+    /// ```no_run
+    /// # use laravel::auth::{Authenticatable, RequestGuard};
+    /// # use laravel::routing::Router;
+    /// # #[derive(Clone)] struct User;
+    /// # impl Authenticatable for User {
+    /// #     type Id = u64;
+    /// #     fn auth_id(&self) -> u64 { 1 }
+    /// #     fn auth_password(&self) -> Option<&laravel::hash::PasswordHash> { None }
+    /// #     fn remember_token(&self) -> Option<&str> { None }
+    /// # }
+    /// # struct ApiKeys;
+    /// # impl RequestGuard for ApiKeys {
+    /// #     type User = User;
+    /// #     async fn user(&self, _: &laravel::http::Request) -> laravel::Result<Option<User>> { Ok(None) }
+    /// # }
+    /// # async fn feed() {}
+    /// # async fn orders() {}
+    /// use laravel::auth::Authenticate;
+    ///
+    /// # fn routes(route: &mut Router) {
+    /// // Optional request guard on a public endpoint:
+    /// route.get("/feed", feed).middleware(Authenticate::try_via::<ApiKeys>());
+    ///
+    /// // Request guard with fallback to the session guard:
+    /// route
+    ///     .get("/orders", orders)
+    ///     .middleware(Authenticate::try_via::<ApiKeys>())
+    ///     .middleware(Authenticate);
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn try_via<G: RequestGuard>() -> AuthenticateVia<G> {
+        AuthenticateVia {
+            required: false,
+            guard: PhantomData,
+        }
     }
 }
 
-/// Lets through only requests that a [`RequestGuard`] authenticates. See [`Authenticate::via`].
-pub struct AuthenticateVia<G>(PhantomData<fn() -> G>);
+/// Runs a [`RequestGuard`] on incoming requests. See [`Authenticate::via`] and
+/// [`Authenticate::try_via`].
+pub struct AuthenticateVia<G> {
+    required: bool,
+    guard: PhantomData<fn() -> G>,
+}
 
 impl<G> fmt::Debug for AuthenticateVia<G> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("AuthenticateVia")
-            .field(&std::any::type_name::<G>())
+        f.debug_struct("AuthenticateVia")
+            .field("guard", &std::any::type_name::<G>())
+            .field("required", &self.required)
             .finish()
     }
 }
@@ -144,14 +199,18 @@ impl<G: RequestGuard> Middleware for AuthenticateVia<G> {
     async fn handle(&self, mut request: Request, next: Next) -> Result<Response> {
         if request.extension::<RequestUser<G::User>>().is_none() {
             let guard = super::services(&request.parts().extensions)?.resolve::<G>().await?;
-            let Some(user) = guard.user(&request).await? else {
-                return Err(unauthenticated());
-            };
-
-            if let Some(cache) = request.extension::<AuthCache>() {
-                cache.forget::<G::User>();
+            match guard.user(&request).await? {
+                Some(user) => {
+                    if let Some(cache) = request.extension::<AuthCache>() {
+                        cache.forget::<G::User>();
+                    }
+                    RequestUser::insert(request.extensions_mut(), user);
+                }
+                None if self.required => return Err(unauthenticated()),
+                None => {
+                    AttemptedRequestGuard::<G::User>::mark(request.extensions_mut());
+                }
             }
-            RequestUser::insert(request.extensions_mut(), user);
         }
 
         Ok(next.run(request).await)

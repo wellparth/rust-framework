@@ -18,7 +18,7 @@ use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use self::guard::ErasedRequestUser;
+use self::guard::{AttemptedRequestGuard, ErasedRequestUser};
 pub use self::guard::{Auth, Authenticated, PendingAttempt, PendingLogin};
 #[doc(hidden)]
 pub use self::guard::{AuthCache, RequestUser};
@@ -446,9 +446,9 @@ pub trait UserProvider: Send + Sync + 'static {
 /// Authenticates a request by the credentials it carries, such as an API key in its
 /// `Authorization` header, without a session.
 ///
-/// A request guard is a [service](crate::container). [`Authenticate::via`] resolves it from the
-/// container and runs it for each request. [`Auth`] then returns the guard's user in handlers and
-/// later middleware.
+/// A request guard is a [service](crate::container). [`Authenticate::via`] and
+/// [`Authenticate::try_via`] resolve it from the container and run it for each request. [`Auth`]
+/// then returns the guard's user in handlers and later middleware.
 ///
 /// ```no_run
 /// # mod app {
@@ -631,6 +631,11 @@ impl Registry {
             .as_ref()
             .ok_or_else(|| crate::error::fail("there's no session guard: register one with `with_auth`"))
     }
+
+    fn session_guard(&self, request: &Request) -> Option<&Arc<dyn ErasedGuard>> {
+        request.extension::<crate::session::Session>()?;
+        self.guard.as_ref()
+    }
 }
 
 /// The request's user is the one a request guard authenticated, or else the session guard's.
@@ -642,10 +647,7 @@ impl Identify for Registry {
             if let Some(user) = request.extension::<ErasedRequestUser>() {
                 return Ok(Some(format!("{}:{}", user.user_type, user.id)));
             }
-            if request.extension::<crate::session::Session>().is_none() {
-                return Ok(None);
-            }
-            let Some(guard) = &self.guard else {
+            let Some(guard) = self.session_guard(request) else {
                 return Ok(None);
             };
 
@@ -667,8 +669,11 @@ impl Identify for Registry {
                     None => false,
                 });
             }
+            let Some(guard) = self.session_guard(request) else {
+                return Ok(false);
+            };
 
-            self.guard()?.check_password(request, password).await
+            guard.check_password(request, password).await
         })
     }
 }
@@ -723,7 +728,7 @@ pub(crate) trait ErasedGuard: Any + Send + Sync {
 ///
 /// # Errors
 ///
-/// Fails when no session guard is registered or resolving the authenticated user fails.
+/// Fails when resolving the application's services or the authenticated user fails.
 #[cfg(feature = "database")]
 pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'static str)>> {
     let registry = services(&request.parts().extensions)?.resolve::<Registry>().await?;
@@ -736,8 +741,9 @@ pub async fn user_id(request: &Request) -> Result<Option<(serde_json::Value, &'s
 
         return Ok(Some((user.id.clone(), column)));
     }
-
-    let guard = registry.guard()?;
+    let Some(guard) = registry.session_guard(request) else {
+        return Ok(None);
+    };
 
     Ok(guard.user_id(request).await?.map(|id| (id, guard.id_column())))
 }

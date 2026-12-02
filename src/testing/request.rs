@@ -372,7 +372,8 @@ impl TestRequest {
     /// Send the request as a logged-in user, for the guard that authenticates the user's type.
     ///
     /// The user isn't stored in the session, and
-    /// [`Authenticate::via`](crate::auth::Authenticate::via) doesn't run its guard. Redirects that
+    /// [`Authenticate::via`](crate::auth::Authenticate::via) (or
+    /// [`Authenticate::try_via`](crate::auth::Authenticate::try_via)) doesn't run its guard. Redirects that
     /// the request follows are sent as the same user, even after a handler logs the user out.
     ///
     /// ```no_run
